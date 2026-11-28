@@ -43,7 +43,7 @@ const initDb = () => db.batch([
   'create table if not exists pay(cid text primary key,uid text,stars int,at int)'
 ], 'write');
 
-const START = 15000, COST = 3000, SELL = 0.5; // SELL: доля оценки, которую платит бот
+const START = 15000, COST = 3000, SELL = 0.5;
 const PK = [
   { id: 'p5', stars: 5, money: 17000 },
   { id: 'p10', stars: 10, money: 32000 },
@@ -312,5 +312,96 @@ app.post('/api/invoice', auth, async (req, res) => {
     if (!p) return res.json({ e: 'Нет такого пакета' });
     const r = await tg('createInvoiceLink', {
       title: fmt(p.money),
-      description: 'Игровые рубли для «Рулетки номеров
-        
+      description: 'Игровые рубли для «Рулетки номеров»',
+      payload: req.uid + ':' + p.id,
+      currency: 'XTR',
+      prices: [{ label: fmt(p.money), amount: p.stars }]
+    });
+    res.json({ link: r.result, e: r.ok ? undefined : 'Ошибка счёта' });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ e: 'Ошибка счёта' });
+  }
+});
+
+const okPay = (uid, payload, stars) => {
+  const [u, pid] = String(payload).split(':');
+  const p = PK.find(x => x.id == pid);
+  return p && u == String(uid) && stars == p.stars ? p : null;
+};
+
+async function onUpdate(u) {
+  if (u.pre_checkout_query) {
+    const pq = u.pre_checkout_query;
+    return tg('answerPreCheckoutQuery', {
+      pre_checkout_query_id: pq.id,
+      ok: !!okPay(pq.from.id, pq.invoice_payload, pq.total_amount),
+      error_message: 'Не удалось провести платёж'
+    });
+  }
+  const msg = u.message;
+  if (!msg) return;
+
+  if (msg.successful_payment) {
+    const sp = msg.successful_payment;
+    const p = okPay(msg.from.id, sp.invoice_payload, sp.total_amount);
+    if (p && sp.currency == 'XTR') {
+      const uid = String(msg.from.id);
+      const cid = sp.telegram_payment_charge_id;
+      const fresh = await locked(async () => {
+        if ((await q('select 1 from pay where cid=?', [cid])).rows.length) return false;
+        const s = await get(uid);
+        s.balance += p.money;
+        await db.batch([
+          { sql: 'insert into pay values(?,?,?,?)', args: [cid, uid, p.stars, Date.now()] },
+          { sql: UPS, args: [uid, JSON.stringify(s)] }
+        ], 'write');
+        return true;
+      });
+      if (fresh) {
+        await tg('sendMessage', { chat_id: msg.chat.id, text: '✅ Зачислено ' + fmt(p.money) });
+      }
+    }
+    return;
+  }
+
+  if (msg.text && msg.text.startsWith('/paysupport')) {
+    return tg('sendMessage', {
+      chat_id: msg.chat.id,
+      text: 'Проблема с оплатой? Напиши администратору бота и приложи скриншот платежа.'
+    });
+  }
+
+  if (msg.text && msg.text.startsWith('/start')) {
+    const replyMarkup = URL_ && URL_.startsWith('https://')
+      ? { reply_markup: { inline_keyboard: [[{ text: '🎰 Играть', web_app: { url: URL_ } }]] } }
+      : {};
+    return tg('sendMessage', {
+      chat_id: msg.chat.id,
+      text: '🚗 Рулетка номеров — крути, собирай, продавай!',
+      ...replyMarkup
+    });
+  }
+}
+
+const poll = async () => {
+  let off = 0;
+  const fails = new Map();
+  for (;;) {
+    try {
+      const r = await tg('getUpdates', {
+        offset: off,
+        timeout: 30,
+        allowed_updates: ['message', 'pre_checkout_query']
+      });
+      for (const u of r.result || []) {
+        try {
+          await onUpdate(u);
+        } catch (e) {
+          const n = (fails.get(u.update_id) || 0) + 1;
+          fails.set(u.update_id, n);
+          console.error('update', u.update_id, e.message);
+          if (n < 5) throw e;
+        }
+        off = u.update_id
+          
