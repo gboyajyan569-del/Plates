@@ -2,6 +2,7 @@
 // База данных — Turso (SQLite в облаке), поэтому данные не пропадают при перезапуске/засыпании Render.
 const express = require('express');
 const crypto = require('crypto');
+const path = require('path');
 const { createClient } = require('@libsql/client');
 
 const T = process.env.BOT_TOKEN;
@@ -45,5 +46,271 @@ const initDb = () => db.batch([
 const START = 15000, COST = 3000, SELL = 0.5; // SELL: доля оценки, которую платит бот
 const PK = [
   { id: 'p5', stars: 5, money: 17000 },
+  { id: 'p10', stars: 10, money: 32000 },
+  { id: 'p15', stars: 15, money: 68000 },
+  { id: 'p20', stars: 20, money: 98000 }
+];
 
-  
+const lvl = sp => {
+  let L = 1;
+  while (sp >= 25 * L * (L + 1)) L++;
+  return L;
+};
+
+const L = {
+  ru: 'АВЕКМНОРСТУХ',
+  ua: 'ABCEHIKMOPTX',
+  by: 'ABEIKMHOPCTX',
+  kz: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+};
+
+const RUR = ['77', '99', '177', '197', '777', '78', '98', '50', '90', '23', '93', '16', '52', '63', '02', '74', '66', '54', '61', '36', '24', '59', '26', '34'];
+const UAR = ['AA', 'KA', 'AB', 'AC', 'AE', 'AH', 'AI', 'AK', 'AM', 'AO', 'AP', 'AT', 'AX', 'BA', 'BB', 'BC', 'BE', 'BH', 'BI', 'BK', 'BM', 'BO', 'BX', 'CA', 'CB', 'CE', 'CH', 'CI'];
+
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const dg = n => Array.from({ length: n }, () => pick('0123456789')).join('');
+const lt = (a, n) => Array.from({ length: n }, () => pick(a)).join('');
+
+const C = {
+  ru: () => {
+    const d = dg(3);
+    return [lt(L.ru, 1) + d + lt(L.ru, 2) + ' ' + pick(RUR), d];
+  },
+  ua: () => {
+    const d = dg(4);
+    return [pick(UAR) + ' ' + d + ' ' + lt(L.ua, 2), d];
+  },
+  by: () => {
+    const d = dg(4);
+    return [d + ' ' + lt(L.by, 2) + '-' + (1 + Math.floor(Math.random() * 7)), d];
+  },
+  kz: () => {
+    const d = dg(3);
+    return [d + ' ' + lt(L.kz, 3) + ' 0' + (1 + Math.floor(Math.random() * 9)), d];
+  }
+};
+
+const TIER = {
+  3: { legend: 60000, epic: 20000, rare: 8000, unc: 2000, common: 1000 },
+  4: { legend: 150000, epic: 40000, rare: 15000, unc: 3000, common: 1000 }
+};
+
+function rate(d) {
+  const A = '0123456789';
+  let k;
+  const rare = d.length == 3
+    ? d.slice(1) == '00'
+    : (d == [...d].reverse().join('') || d.slice(0, 2) == d.slice(2) || (d[0] == d[1] && d[2] == d[3]));
+  if (new Set(d).size == 1) k = 'legend';
+  else if (A.includes(d) || [...A].reverse().join('').includes(d)) k = 'epic';
+  else if (rare) k = 'rare';
+  else if ([...d].some((x, i) => i && x == d[i - 1])) k = 'unc';
+  else k = 'common';
+  return [k, TIER[d.length][k]];
+}
+
+const rollK = () => {
+  const r = Math.random() * 100;
+  return r < 1 ? 'legend' : r < 5 ? 'epic' : r < 17 ? 'rare' : r < 50 ? 'unc' : 'common';
+};
+
+const genK = (c, k) => {
+  for (let i = 0; i < 20000; i++) {
+    const x = C[c]();
+    if (rate(x[1])[0] == k) return x;
+  }
+  return C[c]();
+};
+
+const fmt = n => Math.round(n).toLocaleString('ru-RU') + ' ₽';
+const wealth = s => s.balance + s.plates.reduce((a, p) => a + p.v, 0);
+
+const ACH = [
+  ['f', s => s.spins >= 1, 1000, 'Первая крутка'],
+  ['s25', s => s.spins >= 25, 5000, 'Азартный'],
+  ['s100', s => s.spins >= 100, 25000, 'Заядлый'],
+  ['lg', s => s.ever && s.ever.legend, 20000, 'Золотая жила'],
+  ['ep', s => s.ever && s.ever.epic, 8000, 'Фиолетовый'],
+  ['c4', s => new Set(s.plates.map(p => p.c)).size >= 4, 10000, 'Коллекционер'],
+  ['tr', s => s.sold >= 1, 5000, 'Торговец'],
+  ['m', s => wealth(s) >= 1e6, 50000, 'Миллионер']
+];
+
+const get = async id => {
+  const r = await q('select s from users where id=?', [id]);
+  if (!r.rows.length) {
+    return { balance: START, plates: [], nid: 1, mkt: [], spins: 0, sold: 0, ach: {} };
+  }
+  const parsed = JSON.parse(r.rows[0].s);
+  return {
+    balance: START,
+    plates: [],
+    nid: 1,
+    mkt: [],
+    spins: 0,
+    sold: 0,
+    ach: {},
+    ...parsed
+  };
+};
+
+const UPS = 'insert into users(id,s) values(?,?) on conflict(id) do update set s=excluded.s';
+const put = (id, s) => q(UPS, [id, JSON.stringify(s)]);
+
+function auth(req, res, next) {
+  try {
+    const params = new URLSearchParams(req.get('x-init') || '');
+    const h = params.get('hash');
+    const authDate = Number(params.get('auth_date'));
+    const rawUser = params.get('user');
+    if (!h || !rawUser || !Number.isFinite(authDate)) {
+      return res.status(401).json({ e: 'Открой игру через Telegram' });
+    }
+    params.delete('hash');
+    const str = [...params.entries()].map(([k, v]) => k + '=' + v).sort().join('\n');
+    const key = crypto.createHmac('sha256', 'WebAppData').update(T).digest();
+    const sig = crypto.createHmac('sha256', key).update(str).digest('hex');
+    const fresh = (Date.now() / 1000 - authDate) < 86400;
+    if (sig !== h || !fresh) {
+      return res.status(401).json({ e: 'Открой игру через Telegram' });
+    }
+    const u = JSON.parse(rawUser);
+    if (!u || !u.id) {
+      return res.status(401).json({ e: 'Открой игру через Telegram' });
+    }
+    req.uid = String(u.id);
+    req.name = String(u.first_name || u.username || 'Игрок').slice(0, 24);
+    next();
+  } catch {
+    return res.status(401).json({ e: 'Открой игру через Telegram' });
+  }
+}
+
+const last = new Map();
+
+function applyAchievements(s, m) {
+  s.ach = s.ach || {};
+  ACH.forEach(a => {
+    if (!s.ach[a[0]] && a[1](s)) {
+      s.ach[a[0]] = 1;
+      s.balance += a[2];
+      m.push('🎖 ' + a[3] + ': +' + fmt(a[2]));
+    }
+  });
+}
+
+function act(path, fn) {
+  app.post('/api/' + path, auth, async (req, res) => {
+    try {
+      const now = Date.now();
+      if (now - (last.get(req.uid) || 0) < 400) {
+        return res.json({ e: 'Слишком быстро' });
+      }
+      last.set(req.uid, now);
+
+      const payload = await locked(async () => {
+        const s = await get(req.uid);
+        const m = [];
+        s.name = req.name;
+        const r = await fn(s, m, req.body || {}, req.uid);
+        if (typeof r === 'string') return { e: r, s, packs: PK };
+        applyAchievements(s, m);
+        await put(req.uid, s);
+        return { s, packs: PK, msg: m, ...r };
+      });
+
+      res.json(payload);
+    } catch (e) {
+      console.error(e);
+      res.status(500).json({ e: 'Ошибка сервера, попробуй ещё раз' });
+    }
+  });
+}
+
+const app = express();
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
+
+app.get('/api/ping', (req, res) => res.send('ok'));
+app.get('/health', (req, res) => res.send('ok'));
+
+act('state', () => ({}));
+
+act('spin', (s, m, b) => {
+  if (!C[b.c]) return 'Ошибка';
+  if (s.balance < COST) return '💸 Не хватает денег. Продай номера или загляни в магазин';
+  s.balance -= COST;
+  s.spins = (s.spins || 0) + 1;
+  if (lvl(s.spins) > lvl(s.spins - 1)) {
+    s.balance += 5000;
+    m.push('🆙 Новый уровень: ' + lvl(s.spins) + ' (+5 000 ₽)');
+  }
+  const [p, d] = genK(b.c, rollK());
+  const [k, v] = rate(d);
+  s.plates.push({ id: s.nid++, c: b.c, p, k, v, listed: null });
+  (s.ever = s.ever || {})[k] = 1;
+  return { last: { c: b.c, p, k, v } };
+});
+
+act('bot', (s, m, b) => {
+  const i = s.plates.findIndex(p => p.id == b.id);
+  if (i < 0) return 'Нет такого номера';
+  const p = s.plates.splice(i, 1)[0];
+  const g = Math.floor(p.v * SELL);
+  s.balance += g;
+  m.push('💵 Продано боту: +' + fmt(g));
+  return {};
+});
+
+act('botall', (s, m, b) => {
+  const ks = (b.ks || []).filter(k => ['common', 'unc'].includes(k));
+  const sold = s.plates.filter(p => ks.includes(p.k));
+  if (!sold.length) return 'Нечего продавать';
+  s.plates = s.plates.filter(p => !ks.includes(p.k));
+  const g = sold.reduce((a, p) => a + Math.floor(p.v * SELL), 0);
+  s.balance += g;
+  m.push('💵 Продано ' + sold.length + ' шт.: +' + fmt(g));
+  return {};
+});
+
+act('bonus', s => {
+  const w = 6048e5 - (Date.now() - (s.bonusAt || 0));
+  if (w > 0) {
+    const dd = Math.floor(w / 864e5);
+    return 'Бонус через ' + (dd ? dd + ' дн. ' : '') + Math.ceil(w % 864e5 / 36e5) + ' ч.';
+  }
+  s.balance += START;
+  s.bonusAt = Date.now();
+  return { msg: ['🎁 +' + fmt(START)] };
+});
+
+act('streak', (s, m) => {
+  const t0 = new Date().toISOString().slice(0, 10);
+  const y0 = new Date(Date.now() - 864e5).toISOString().slice(0, 10);
+  const s0 = s.streak || { n: 0 };
+  if (s0.d == t0) return 'Уже получено';
+  const n = s0.d == y0 ? s0.n + 1 : 1;
+  const r = 1000 * Math.min(n, 7);
+  s.streak = { d: t0, n };
+  s.balance += r;
+  m.push('🔥 День ' + n + ': +' + fmt(r));
+  return {};
+});
+
+const tg = async (m, b) => {
+  const res = await fetch(`https://api.telegram.org/bot${T}/${m}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(b)
+  });
+  return res.json();
+};
+
+app.post('/api/invoice', auth, async (req, res) => {
+  try {
+    const p = PK.find(x => x.id == req.body.pack);
+    if (!p) return res.json({ e: 'Нет такого пакета' });
+    const r = await tg('createInvoiceLink', {
+      title: fmt(p.money),
+      description: 'Игровые рубли для «Рулетки номеров
+        
