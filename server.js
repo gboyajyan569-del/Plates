@@ -1,178 +1,132 @@
-/* Сервер для игры «Рулетка автономеров»: чат, топ богачей, покупка валюты за Telegram Stars.
-   Без зависимостей, нужен Node.js 18+.
-   Переменные окружения:
-     BOT_TOKEN   — токен бота от @BotFather (обязательно)
-     PUBLIC_URL  — https-адрес этого сервера (чтобы /start в боте показывал кнопку «Играть»)
-     PORT        — порт (по умолчанию 3000)
-     DATA_FILE   — файл для данных (по умолчанию ./data.json)                                  */
-const http = require("http"), fs = require("fs"), path = require("path"), crypto = require("crypto");
+// BOT_TOKEN=... WEBAPP_URL=https://твой-https-домен TURSO_URL=libsql://... TURSO_TOKEN=... node server.js   (Node 18+)
+// База данных — Turso (SQLite в облаке), поэтому данные не пропадают при перезапуске/засыпании Render.
+const express=require('express'),crypto=require('crypto'),{createClient}=require('@libsql/client');
+const T=process.env.BOT_TOKEN,URL_=process.env.WEBAPP_URL||process.env.PUBLIC_URL,PORT=process.env.PORT||3000;
+if(!process.env.TURSO_URL)console.warn('⚠️  TURSO_URL не задан: база пишется в локальный файл game.db и на бесплатном Render СТИРАЕТСЯ при каждом перезапуске!');
+const db=createClient({url:process.env.TURSO_URL||'file:game.db',authToken:process.env.TURSO_TOKEN});
+const q=(sql,args=[])=>db.execute({sql,args});
+const rows=r=>r.rows.map(x=>({...x}));
+// Все изменения идут по одной очереди: так два запроса не перетрут друг другу баланс (раньше это обеспечивал синхронный SQLite).
+let chain=Promise.resolve();
+const locked=fn=>{const p=chain.then(()=>fn());chain=p.catch(()=>{});return p};
+const initDb=()=>db.batch([
+ 'create table if not exists users(id text primary key,s text not null)',
+ 'create table if not exists market(id integer primary key autoincrement,seller text,sname text,c text,p text,k text,v int,price int)',
+ 'create table if not exists chat(id integer primary key autoincrement,uid text,name text,text text,at int)',
+ 'create table if not exists pay(cid text primary key,uid text,stars int,at int)'],'write');
+const START=15000,COST=3000,SELL=.5; // SELL: доля оценки, которую платит бот
+const PK=[{id:'p5',stars:5,money:17000},{id:'p10',stars:10,money:32000},{id:'p15',stars:15,money:68000},{id:'p20',stars:20,money:98000}];
+const lvl=sp=>{let L=1;while(sp>=25*L*(L+1))L++;return L};
+const L={ru:"АВЕКМНОРСТУХ",ua:"ABCEHIKMOPTX",by:"ABEIKMHOPCTX",kz:"ABCDEFGHIJKLMNOPQRSTUVWXYZ"};
+const RUR=["77","99","177","197","777","78","98","50","90","23","93","16","52","63","02","74","66","54","61","36","24","59","26","34"];
+const UAR=["AA","KA","AB","AC","AE","AH","AI","AK","AM","AO","AP","AT","AX","BA","BB","BC","BE","BH","BI","BK","BM","BO","BX","CA","CB","CE","CH","CI"];
+const pick=a=>a[Math.floor(Math.random()*a.length)],dg=n=>Array.from({length:n},()=>pick("0123456789")).join(""),lt=(a,n)=>Array.from({length:n},()=>pick(a)).join("");
+const C={
+ ru:()=>{const d=dg(3);return[lt(L.ru,1)+d+lt(L.ru,2)+" "+pick(RUR),d]},
+ ua:()=>{const d=dg(4);return[pick(UAR)+" "+d+" "+lt(L.ua,2),d]},
+ by:()=>{const d=dg(4);return[d+" "+lt(L.by,2)+"-"+(1+Math.floor(Math.random()*7)),d]},
+ kz:()=>{const d=dg(3);return[d+" "+lt(L.kz,3)+" 0"+(1+Math.floor(Math.random()*9)),d]}};
+const TIER={3:{legend:60000,epic:20000,rare:8000,unc:2000,common:1000},4:{legend:150000,epic:40000,rare:15000,unc:3000,common:1000}};
+function rate(d){const A="0123456789";let k;
+ const rare=d.length==3?d.slice(1)=="00":(d==[...d].reverse().join("")||d.slice(0,2)==d.slice(2)||(d[0]==d[1]&&d[2]==d[3]));
+ if(new Set(d).size==1)k="legend";else if(A.includes(d)||[...A].reverse().join("").includes(d))k="epic";
+ else if(rare)k="rare";else if([...d].some((x,i)=>i&&x==d[i-1]))k="unc";else k="common";
+ return[k,TIER[d.length][k]]}
+const rollK=()=>{const r=Math.random()*100;return r<1?"legend":r<5?"epic":r<17?"rare":r<50?"unc":"common"}; // шансы 1/4/12/33/50 %
+const genK=(c,k)=>{for(let i=0;i<20000;i++){const x=C[c]();if(rate(x[1])[0]==k)return x}return C[c]()};
+const fmt=n=>Math.round(n).toLocaleString('ru-RU')+' ₽';
+const wealth=s=>s.balance+s.plates.reduce((a,p)=>a+p.v,0);
+const ACH=[['f',s=>s.spins>=1,1000,'Первая крутка'],['s25',s=>s.spins>=25,5000,'Азартный'],['s100',s=>s.spins>=100,25000,'Заядлый'],
+ ['lg',s=>s.ever&&s.ever.legend,20000,'Золотая жила'],['ep',s=>s.ever&&s.ever.epic,8000,'Фиолетовый'],
+ ['c4',s=>new Set(s.plates.map(p=>p.c)).size>=4,10000,'Коллекционер'],['tr',s=>s.sold>=1,5000,'Торговец'],['m',s=>wealth(s)>=1e6,50000,'Миллионер']];
+const get=async id=>{const r=await q('select s from users where id=?',[id]);return r.rows.length?JSON.parse(r.rows[0].s):{balance:START,plates:[],nid:1,mkt:[],spins:0,ach:{}}};
+const UPS='insert into users(id,s) values(?,?) on conflict(id) do update set s=excluded.s';
+const put=(id,s)=>q(UPS,[id,JSON.stringify(s)]);
 
-const BOT_TOKEN = process.env.BOT_TOKEN || "";
-const PUBLIC_URL = process.env.PUBLIC_URL || "";
-const PORT = +process.env.PORT || 3000;
-const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, "data.json");
-const TG_API = "https://api.telegram.org/bot" + BOT_TOKEN;
+function auth(req,res,next){
+ const q=new URLSearchParams(req.get('x-init')||''),h=q.get('hash');q.delete('hash');
+ const str=[...q.entries()].map(([k,v])=>k+'='+v).sort().join('\n');
+ const key=crypto.createHmac('sha256','WebAppData').update(T).digest();
+ const ok=h&&crypto.createHmac('sha256',key).update(str).digest('hex')===h&&Date.now()/1e3-q.get('auth_date')<86400;
+ if(!ok)return res.status(401).json({e:'Открой игру через Telegram'});
+ const u=JSON.parse(q.get('user'));req.uid=String(u.id);req.name=String(u.first_name||u.username||'Игрок').slice(0,24);next()}
 
-/* [звёзд, рублей в игре] — как в index.html (PACKS) */
-const PACKS = [[10, 50000], [25, 125000], [50, 250000], [100, 500000]];
+const last=new Map();
+function act(path,fn){app.post('/api/'+path,auth,async(req,res)=>{
+ try{
+  const now=Date.now();if(now-(last.get(req.uid)||0)<400)return res.json({e:'Слишком быстро'});last.set(req.uid,now);
+  res.json(await locked(async()=>{
+   const s=await get(req.uid),m=[];s.name=req.name;const r=await fn(s,m,req.body||{},req.uid);
+   if(typeof r=='string')return{e:r,s,packs:PK};
+   s.ach=s.ach||{};ACH.forEach(a=>{if(!s.ach[a[0]]&&a[1](s)){s.ach[a[0]]=1;s.balance+=a[2];m.push('🎖 '+a[3]+': +'+fmt(a[2]))}});
+   await put(req.uid,s);return{s,packs:PK,msg:m,...r}}))
+ }catch(e){console.error(e);res.status(500).json({e:'Ошибка сервера, попробуй ещё раз'})}})}
 
-/* ===== хранилище (в памяти + файл) ===== */
-let state = { msgs: [], nid: 1, players: {}, pending: {}, paid: {} };
-try { state = Object.assign(state, JSON.parse(fs.readFileSync(DATA_FILE, "utf8"))); } catch (e) {}
-let saveT = null;
-function save() {
-  clearTimeout(saveT);
-  saveT = setTimeout(() => {
-    try { fs.writeFileSync(DATA_FILE + ".tmp", JSON.stringify(state)); fs.renameSync(DATA_FILE + ".tmp", DATA_FILE); } catch (e) { console.error("save:", e.message); }
-  }, 500);
-}
+const app=express();app.use(express.json());app.use(express.static('public'));
+app.get('/api/ping',(q_,r)=>r.send('ok'));app.get('/health',(q_,r)=>r.send('ok')); // для UptimeRobot
+act('state',()=>({}));
+act('spin',(s,m,b)=>{
+ if(!C[b.c])return'Ошибка';if(s.balance<COST)return'💸 Не хватает денег Продай номера или загляни в магазин';
+ s.balance-=COST;s.spins=(s.spins||0)+1;if(lvl(s.spins)>lvl(s.spins-1)){s.balance+=5000;m.push('🆙 Новый уровень: '+lvl(s.spins)+' (+5 000 ₽)')}
+ const[p,d]=genK(b.c,rollK()),[k,v]=rate(d);
+ s.plates.push({id:s.nid++,c:b.c,p,k,v,listed:null});(s.ever=s.ever||{})[k]=1;return{last:{c:b.c,p,k,v}}});
+act('bot',(s,m,b)=>{const i=s.plates.findIndex(p=>p.id==b.id);if(i<0)return'Нет такого номера';
+ const p=s.plates.splice(i,1)[0],g=Math.floor(p.v*SELL);s.balance+=g;m.push('💵 Продано боту: +'+fmt(g));return{}});
+act('botall',(s,m,b)=>{const ks=(b.ks||[]).filter(k=>['common','unc'].includes(k)),sold=s.plates.filter(p=>ks.includes(p.k));
+ if(!sold.length)return'Нечего продавать';s.plates=s.plates.filter(p=>!ks.includes(p.k));const g=sold.reduce((a,p)=>a+Math.floor(p.v*SELL),0);s.balance+=g;m.push('💵 Продано '+sold.length+' шт.: +'+fmt(g));return{}});
+act('bonus',s=>{const w=6048e5-(Date.now()-(s.bonusAt||0));
+ if(w>0){const dd=Math.floor(w/864e5);return'Бонус через '+(dd?dd+' дн. ':'')+Math.ceil(w%864e5/36e5)+' ч.'}
+ s.balance+=START;s.bonusAt=Date.now();return{msg:['🎁 +'+fmt(START)]}});
+act('streak',(s,m)=>{const t0=new Date().toISOString().slice(0,10),y0=new Date(Date.now()-864e5).toISOString().slice(0,10),s0=s.streak||{n:0};
+ if(s0.d==t0)return'Уже получено';const n=s0.d==y0?s0.n+1:1,r=1000*Math.min(n,7);s.streak={d:t0,n};s.balance+=r;m.push('🔥 День '+n+': +'+fmt(r));return{}});
 
-/* ===== проверка пользователя Telegram (initData) ===== */
-function auth(req) {
-  const raw = req.headers["x-init"];
-  if (!raw || !BOT_TOKEN) return null;
-  try {
-    const p = new URLSearchParams(raw), hash = p.get("hash");
-    if (!hash) return null;
-    p.delete("hash");
-    const dcs = [...p.entries()].map(([k, v]) => k + "=" + v).sort().join("\n");
-    const secret = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
-    const h = crypto.createHmac("sha256", secret).update(dcs).digest("hex");
-    const a = Buffer.from(h), b = Buffer.from(hash);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-    if (Date.now() / 1000 - (+p.get("auth_date") || 0) > 7 * 86400) return null;
-    const u = JSON.parse(p.get("user") || "null");
-    if (!u || !u.id) return null;
-    const name = [u.first_name, u.last_name].filter(Boolean).join(" ").slice(0, 30) || u.username || "Игрок";
-    return { id: String(u.id), name };
-  } catch (e) { return null; }
-}
+const tg=(m,b)=>fetch(`https://api.telegram.org/bot${T}/${m}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json());
+app.post('/api/invoice',auth,async(req,res)=>{
+ try{
+  const p=PK.find(x=>x.id==req.body.pack);if(!p)return res.json({e:'Нет такого пакета'});
+  const r=await tg('createInvoiceLink',{title:fmt(p.money),description:'Игровые рубли для «Рулетки номеров»',payload:req.uid+':'+p.id,currency:'XTR',prices:[{label:fmt(p.money),amount:p.stars}]});
+  res.json({link:r.result,e:r.ok?undefined:'Ошибка счёта'})
+ }catch(e){console.error(e);res.status(500).json({e:'Ошибка счёта'})}});
 
-/* ===== простые ограничения частоты ===== */
-const last = {};
-const tooFast = (key, ms) => { const n = Date.now(); if (last[key] && n - last[key] < ms) return true; last[key] = n; return false; };
-
-/* ===== запросы к Bot API ===== */
-async function tg(method, body) {
-  const r = await fetch(TG_API + "/" + method, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
-  const j = await r.json();
-  if (!j.ok) throw new Error(method + ": " + j.description);
-  return j.result;
-}
-
-/* ===== обработка событий бота (оплата Stars, /start) ===== */
-async function handleUpdate(u) {
-  if (u.pre_checkout_query) {
-    const q = u.pre_checkout_query;
-    let ok = false;
-    try { const [uid, i] = q.invoice_payload.split(":"); const pk = PACKS[+i]; ok = !!pk && q.currency === "XTR" && q.total_amount === pk[0] && String(q.from.id) === uid; } catch (e) {}
-    await tg("answerPreCheckoutQuery", ok ? { pre_checkout_query_id: q.id, ok: true } : { pre_checkout_query_id: q.id, ok: false, error_message: "Неверный платёж" });
-  }
-  const m = u.message;
-  if (m && m.successful_payment) {
-    const sp = m.successful_payment, id = sp.telegram_payment_charge_id;
-    if (!state.paid[id]) {
-      const [uid, i] = (sp.invoice_payload || "").split(":"), pk = PACKS[+i];
-      if (pk && sp.currency === "XTR" && sp.total_amount === pk[0] && String(m.from.id) === uid) {
-        state.paid[id] = 1;
-        state.pending[uid] = (state.pending[uid] || 0) + pk[1];
-        save();
-      }
-    }
-  } else if (m && m.text && /^\/start/.test(m.text) && PUBLIC_URL) {
-    await tg("sendMessage", { chat_id: m.chat.id, text: "Крути номера, собирай коллекцию 🎰", reply_markup: { inline_keyboard: [[{ text: "🎰 Играть", web_app: { url: PUBLIC_URL } }]] } });
-  }
-}
-async function poll() {
-  let offset = 0;
-  try { await tg("deleteWebhook", {}); } catch (e) { console.error(e.message); }
-  for (;;) {
-    try {
-      const ups = await tg("getUpdates", { offset, timeout: 30, allowed_updates: ["message", "pre_checkout_query"] });
-      for (const u of ups) { offset = u.update_id + 1; try { await handleUpdate(u); } catch (e) { console.error("update:", e.message); } }
-    } catch (e) { console.error("poll:", e.message); await new Promise(r => setTimeout(r, 3000)); }
-  }
-}
-
-/* ===== HTTP ===== */
-const readBody = req => new Promise(res => {
-  let b = ""; req.on("data", c => { b += c; if (b.length > 10000) req.destroy(); });
-  req.on("end", () => { try { res(JSON.parse(b || "{}")); } catch (e) { res({}); } });
-});
-const send = (res, code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
-
-async function route(req, res, url) {
-  const me = auth(req);
-  if (!me) return send(res, 401, { error: "auth" });
-  const p = url.pathname;
-
-  if (p === "/api/ping") return send(res, 200, { ok: true });
-
-  if (p === "/api/chat" && req.method === "GET") {
-    const after = +url.searchParams.get("after") || 0;
-    const list = state.msgs.filter(m => m.id > after);
-    return send(res, 200, { msgs: after ? list : list.slice(-50) });
-  }
-  if (p === "/api/chat" && req.method === "POST") {
-    const b = await readBody(req), t = String(b.text || "").replace(/\s+/g, " ").trim().slice(0, 200);
-    if (!t) return send(res, 400, { error: "empty" });
-    if (tooFast("c" + me.id, 1500)) return send(res, 429, { error: "slow" });
-    state.msgs.push({ id: state.nid++, u: me.id, n: me.name, t });
-    if (state.msgs.length > 200) state.msgs = state.msgs.slice(-200);
-    save();
-    return send(res, 200, { ok: true });
-  }
-
-  if (p === "/api/me" && req.method === "POST") {
-    const b = await readBody(req), w = Math.max(0, Math.min(1e15, +b.wealth || 0)), s = Math.max(0, Math.min(1e9, Math.floor(+b.spins || 0)));
-    state.players[me.id] = { name: me.name, wealth: Math.round(w), spins: s };
-    save();
-    return send(res, 200, { ok: true });
-  }
-  if (p === "/api/top") {
-    const top = Object.entries(state.players).map(([id, v]) => ({ id, name: v.name, wealth: v.wealth }))
-      .sort((a, b) => b.wealth - a.wealth).slice(0, 20);
-    return send(res, 200, { top });
-  }
-
-  if (p === "/api/invoice" && req.method === "POST") {
-    const b = await readBody(req), pk = PACKS[+b.pack];
-    if (!pk) return send(res, 400, { error: "pack" });
-    if (tooFast("i" + me.id, 2000)) return send(res, 429, { error: "slow" });
-    try {
-      const link = await tg("createInvoiceLink", {
-        title: "Игровая валюта", description: pk[0] + " ⭐ → " + pk[1].toLocaleString("ru-RU") + " ₽ в игре",
-        payload: me.id + ":" + b.pack + ":" + Date.now(), provider_token: "", currency: "XTR", prices: [{ label: "Валюта", amount: pk[0] }]
-      });
-      return send(res, 200, { link });
-    } catch (e) { console.error("invoice:", e.message); return send(res, 500, { error: "invoice" }); }
-  }
-  if (p === "/api/claim" && req.method === "POST") {
-    const amount = state.pending[me.id] || 0;
-    if (amount) { delete state.pending[me.id]; save(); }
-    return send(res, 200, { amount });
-  }
-  send(res, 404, { error: "nf" });
-}
-
-const server = http.createServer((req, res) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Init");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
-  const url = new URL(req.url, "http://x");
-  if (url.pathname.startsWith("/api/")) return route(req, res, url).catch(e => { console.error(e); send(res, 500, { error: "server" }); });
-  if (url.pathname === "/" || url.pathname === "/index.html") {
-    try { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" }); return res.end(fs.readFileSync(path.join(__dirname, "index.html"))); }
-    catch (e) { res.writeHead(404); return res.end("index.html не найден рядом с server.js"); }
-  }
-  res.writeHead(404); res.end("Not found");
-});
-
-if (require.main === module) {
-  if (!BOT_TOKEN) { console.error("Нет BOT_TOKEN"); process.exit(1); }
-  server.listen(PORT, () => console.log("Сервер запущен на порту " + PORT));
-  poll();
-} else {
-  module.exports = { server, handleUpdate, state, PACKS };
-}
+const okPay=(uid,payload,stars)=>{const[u,pid]=String(payload).split(':'),p=PK.find(x=>x.id==pid);return p&&u==String(uid)&&stars==p.stars?p:null};
+async function onUpdate(u){
+ if(u.pre_checkout_query){const q=u.pre_checkout_query;return tg('answerPreCheckoutQuery',{pre_checkout_query_id:q.id,ok:!!okPay(q.from.id,q.invoice_payload,q.total_amount),error_message:'Не удалось провести платёж'})}
+ const msg=u.message;if(!msg)return;
+ if(msg.successful_payment){const sp=msg.successful_payment,p=okPay(msg.from.id,sp.invoice_payload,sp.total_amount);
+  if(p&&sp.currency=='XTR'){
+   const uid=String(msg.from.id),cid=sp.telegram_payment_charge_id;
+   // платёж и зачисление пишутся одной транзакцией; повторная доставка того же платежа игнорируется
+   const fresh=await locked(async()=>{
+    if((await q('select 1 from pay where cid=?',[cid])).rows.length)return false;
+    const s=await get(uid);s.balance+=p.money;
+    await db.batch([{sql:'insert into pay values(?,?,?,?)',args:[cid,uid,p.stars,Date.now()]},{sql:UPS,args:[uid,JSON.stringify(s)]}],'write');return true});
+   if(fresh)tg('sendMessage',{chat_id:msg.chat.id,text:'✅ Зачислено '+fmt(p.money)})}return}
+ if(msg.text&&msg.text.startsWith('/paysupport'))return tg('sendMessage',{chat_id:msg.chat.id,text:'Проблема с оплатой? Напиши администратору бота и приложи скриншот платежа.'});
+ if(msg.text&&msg.text.startsWith('/start'))return tg('sendMessage',{chat_id:msg.chat.id,text:'🚗 Рулетка номеров — крути, собирай, продавай!',reply_markup:{inline_keyboard:[[{text:'🎰 Играть',web_app:{url:URL_}}]]}})}
+const poll=async()=>{let off=0;const fails=new Map();for(;;){try{const r=await tg('getUpdates',{offset:off,timeout:30,allowed_updates:['message','pre_checkout_query']});
+ for(const u of r.result||[]){
+  try{await onUpdate(u)}catch(e){const n=(fails.get(u.update_id)||0)+1;fails.set(u.update_id,n);console.error('update',u.update_id,e.message);if(n<5)throw e} // не теряем платёж при сбое базы: пробуем снова
+  off=u.update_id+1}}catch(e){await new Promise(r=>setTimeout(r,3000))}}};
+act('list',async(s,m,b,uid)=>{const i=s.plates.findIndex(p=>p.id==b.id),pr=Math.floor(+b.price);
+ if(i<0)return'Нет такого номера';if(!(pr>=100&&pr<=1e7))return'Цена от 100 до 10 000 000 ₽';
+ if((await q('select count(*) n from market where seller=?',[uid])).rows[0].n>=10)return'Не больше 10 лотов';
+ const p=s.plates.splice(i,1)[0];await q('insert into market(seller,sname,c,p,k,v,price) values(?,?,?,?,?,?,?)',[uid,s.name,p.c,p.p,p.k,p.v,pr]);m.push('🏪 Выставлено за '+fmt(pr));return{}});
+act('unlist',async(s,m,b,uid)=>{const r=(await q('select * from market where id=? and seller=?',[+b.mid||0,uid])).rows[0];if(!r)return'Лот не найден';
+ await q('delete from market where id=?',[r.id]);s.plates.push({id:s.nid++,c:r.c,p:r.p,k:r.k,v:r.v,listed:null});return{}});
+act('buy',async(s,m,b,uid)=>{const r=(await q('select * from market where id=?',[+b.mid||0])).rows[0];if(!r)return'Уже продан';if(r.seller==uid)return'Это твой лот';
+ if(s.balance<r.price)return'💸 Не хватает денег ';if(!(await q('delete from market where id=?',[r.id])).rowsAffected)return'Уже продан';
+ s.balance-=r.price;s.plates.push({id:s.nid++,c:r.c,p:r.p,k:r.k,v:r.v,listed:null});
+ const o=await get(r.seller);o.balance+=Math.floor(r.price*.95);o.sold=(o.sold||0)+1;await put(r.seller,o);
+ tg('sendMessage',{chat_id:r.seller,text:'💸 Продан номер '+r.p+' за '+fmt(r.price)+' (комиссия 5%)'}).catch(()=>{});m.push('🛒 Куплено: '+r.p);return{}});
+const safe=h=>async(req,res)=>{try{await h(req,res)}catch(e){console.error(e);res.status(500).json({e:'Ошибка сервера, попробуй ещё раз'})}};
+app.post('/api/market',auth,safe(async(req,res)=>res.json({rows:rows(await q('select * from market order by id desc limit 100')),me:req.uid})));
+app.post('/api/chat',auth,safe(async(req,res)=>{const a=+req.body.after||0;
+ res.json({me:req.uid,rows:rows(a?await q('select * from chat where id>? order by id limit 100',[a]):await q('select * from (select * from chat order by id desc limit 50) order by id'))})}));
+const cs=new Map();
+app.post('/api/chatsend',auth,safe(async(req,res)=>{const t=String(req.body.text||'').trim().slice(0,200),n=Date.now();
+ if(!t)return res.json({e:'Пусто'});if(n-(cs.get(req.uid)||0)<1500)return res.json({e:'Не так быстро'});
+ if(/https?:|www\.|t\.me|@\w{4,}/i.test(t))return res.json({e:'Ссылки и упоминания запрещены'});
+ cs.set(req.uid,n);await q('insert into chat(uid,name,text,at) values(?,?,?,?)',[req.uid,req.name,t,n]);
+ await q('delete from chat where id<(select max(id)-1000 from chat)');res.json({})}));
+initDb().then(()=>{app.listen(PORT,()=>console.log('http://localhost:'+PORT));poll()}).catch(e=>{console.error('Не удалось подключиться к базе:',e.message);process.exit(1)});
+                                                 
