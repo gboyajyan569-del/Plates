@@ -43,7 +43,7 @@ const initDb = () => db.batch([
   'create table if not exists pay(cid text primary key,uid text,stars int,at int)'
 ], 'write');
 
-const START = 15000, COST = 3000, SELL = 0.5;
+const START = 15000, COST = 3000, SELL = 0.5; // SELL: доля оценки, которую платит бот
 const PK = [
   { id: 'p5', stars: 5, money: 17000 },
   { id: 'p10', stars: 10, money: 32000 },
@@ -403,5 +403,112 @@ const poll = async () => {
           console.error('update', u.update_id, e.message);
           if (n < 5) throw e;
         }
-        off = u.update_id
-          
+        off = u.update_id + 1;
+      }
+    } catch {
+      await new Promise(r => setTimeout(r, 3000));
+    }
+  }
+};
+
+act('list', async (s, m, b, uid) => {
+  const i = s.plates.findIndex(p => p.id == b.id);
+  const pr = Math.floor(+b.price);
+  if (i < 0) return 'Нет такого номера';
+  if (!(pr >= 100 && pr <= 1e7)) return 'Цена от 100 до 10 000 000 ₽';
+  if ((await q('select count(*) n from market where seller=?', [uid])).rows[0].n >= 10) {
+    return 'Не больше 10 лотов';
+  }
+  const p = s.plates[i];
+  await q(
+    'insert into market(seller,sname,c,p,k,v,price) values(?,?,?,?,?,?,?)',
+    [uid, s.name, p.c, p.p, p.k, p.v, pr]
+  );
+  s.plates.splice(i, 1);
+  m.push('🏪 Выставлено за ' + fmt(pr));
+  return {};
+});
+
+act('unlist', async (s, m, b, uid) => {
+  const r = (await q('select * from market where id=? and seller=?', [+b.mid || 0, uid])).rows[0];
+  if (!r) return 'Лот не найден';
+  s.plates.push({ id: s.nid++, c: r.c, p: r.p, k: r.k, v: r.v, listed: null });
+  await q('delete from market where id=?', [r.id]);
+  return {};
+});
+
+act('buy', async (s, m, b, uid) => {
+  const r = (await q('select * from market where id=?', [+b.mid || 0])).rows[0];
+  if (!r) return 'Уже продан';
+  if (r.seller == uid) return 'Это твой лот';
+  if (s.balance < r.price) return '💸 Не хватает денег';
+
+  const del = await q('delete from market where id=?', [r.id]);
+  if (!del.rowsAffected) return 'Уже продан';
+
+  const sellerState = await get(r.seller);
+  sellerState.balance += Math.floor(r.price * 0.95);
+  sellerState.sold = (sellerState.sold || 0) + 1;
+  applyAchievements(sellerState, []);
+  await put(r.seller, sellerState);
+
+  s.balance -= r.price;
+  s.plates.push({ id: s.nid++, c: r.c, p: r.p, k: r.k, v: r.v, listed: null });
+
+  tg('sendMessage', {
+    chat_id: r.seller,
+    text: '💸 Продан номер ' + r.p + ' за ' + fmt(r.price) + ' (комиссия 5%)'
+  }).catch(err => console.error('notify seller failed:', err.message));
+
+  m.push('🛒 Куплено: ' + r.p);
+  return {};
+});
+
+const safe = h => async (req, res) => {
+  try {
+    await h(req, res);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ e: 'Ошибка сервера, попробуй ещё раз' });
+  }
+};
+
+app.post('/api/market', auth, safe(async (req, res) => {
+  res.json({ rows: rows(await q('select * from market order by id desc limit 100')), me: req.uid });
+}));
+
+app.post('/api/chat', auth, safe(async (req, res) => {
+  const a = +req.body.after || 0;
+  res.json({
+    me: req.uid,
+    rows: rows(
+      a
+        ? await q('select * from chat where id>? order by id limit 100', [a])
+        : await q('select * from (select * from chat order by id desc limit 50) order by id')
+    )
+  });
+}));
+
+const cs = new Map();
+app.post('/api/chatsend', auth, safe(async (req, res) => {
+  const t = String(req.body.text || '').trim().slice(0, 200);
+  const n = Date.now();
+  if (!t) return res.json({ e: 'Пусто' });
+  if (n - (cs.get(req.uid) || 0) < 1500) return res.json({ e: 'Не так быстро' });
+  if (/https?:|www\.|t\.me|@\w{4,}/i.test(t)) return res.json({ e: 'Ссылки и упоминания запрещены' });
+  cs.set(req.uid, n);
+  await q('insert into chat(uid,name,text,at) values(?,?,?,?)', [req.uid, req.name, t, n]);
+  await q('delete from chat where id<(select max(id)-1000 from chat)');
+  res.json({});
+}));
+
+initDb()
+  .then(() => {
+    app.listen(PORT, () => console.log('Сервер запущен на порту ' + PORT));
+    poll();
+  })
+  .catch(e => {
+    console.error('Не удалось подключиться к базе:', e.message);
+    process.exit(1);
+  });
+    
