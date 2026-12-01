@@ -42,7 +42,7 @@ const initDb = () => db.batch([
   'create table if not exists claims(id integer primary key autoincrement,uid text,money int,at int)'
 ], 'write');
 
-const START = 150000, COST = 15000, SELL = 0.5;
+const START = 150000, COST = 5000, SELL = 0.5;
 
 // ================= АВТОСАЛОН (все цены выше 1 000 000) =================
 const CARS = [
